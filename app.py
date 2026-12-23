@@ -1,8 +1,14 @@
-from flask import Flask, jsonify, request, render_template, send_file
+from flask import Flask, jsonify, request, render_template, send_file, session
 from werkzeug.utils import secure_filename
 
 import os
 import math
+import secrets
+import re
+import time
+from pathlib import Path
+from contextlib import closing
+from werkzeug.exceptions import RequestEntityTooLarge
 import pandas as pd
 import numpy as np
 
@@ -26,28 +32,49 @@ app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-UPLOAD_FOLDER = os.path.join(
-    BASE_DIR,
-    "uploads"
+# Demo defaults: bounded input, no persistent raw uploads, private downloads.
+app.config.update(
+    SECRET_KEY=os.environ.get("DATATRUST_SECRET_KEY") or secrets.token_hex(32),
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("DATATRUST_SECURE_COOKIE") == "1",
+    CLEANED_FOLDER=os.environ.get("DATATRUST_CLEANED_DIR", os.path.join(BASE_DIR, "cleaned")),
+    STORE_RECORDS=os.environ.get("DATATRUST_STORE_RECORDS") == "1",
 )
+DOWNLOAD_TTL = 3600
+os.makedirs(app.config["CLEANED_FOLDER"], exist_ok=True)
 
-CLEANED_FOLDER = os.path.join(
-    BASE_DIR,
-    "cleaned"
-)
 
-app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-app.config["CLEANED_FOLDER"] = CLEANED_FOLDER
+@app.errorhandler(RequestEntityTooLarge)
+def too_large(error):
+    return jsonify(error="Upload exceeds the 5 MB request limit."), 413
 
-os.makedirs(
-    UPLOAD_FOLDER,
-    exist_ok=True
-)
 
-os.makedirs(
-    CLEANED_FOLDER,
-    exist_ok=True
-)
+@app.after_request
+def protect_api_responses(response):
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def cleanup_downloads():
+    """Best-effort removal of expired generated exports on later requests."""
+    for path in Path(app.config["CLEANED_FOLDER"]).glob("*.csv"):
+        try:
+            if not re.fullmatch(r"[0-9a-f]{32}_[0-9a-f]{32}_.*\.csv", path.name):
+                continue
+            if path.is_file() and time.time() - path.stat().st_mtime > DOWNLOAD_TTL:
+                path.unlink()
+        except OSError:
+            continue
+
+
+def download_owner():
+    if "download_owner" not in session:
+        session["download_owner"] = secrets.token_hex(16)
+    return session["download_owner"]
 
 
 # ============================================================
@@ -349,31 +376,8 @@ def is_valid_email(value):
 # ============================================================
 
 def is_valid_phone(value):
-
-    if value is None:
-        return False
-
-    value = str(value).strip()
-
-    if value == "":
-        return False
-
-    import re
-
-    digits = re.sub(
-        r"\D",
-        "",
-        value
-    )
-
-    # Remove Indian country code
-    if (
-        digits.startswith("91")
-        and len(digits) == 12
-    ):
-        digits = digits[2:]
-
-    return len(digits) == 10
+    from services.validator import is_valid_phone as validate_phone
+    return validate_phone(value)
 
 
 # ============================================================
@@ -913,26 +917,10 @@ def upload_file():
         # SAVE FILE
         # ----------------------------------------------------
 
-        filename = secure_filename(
-            file.filename
-        )
-
-        file_path = os.path.join(
-            app.config["UPLOAD_FOLDER"],
-            filename
-        )
-
-        file.save(
-            file_path
-        )
-
-        # ----------------------------------------------------
-        # LOAD DATA
-        # ----------------------------------------------------
-
-        df = load_data(
-            file_path
-        )
+        filename = (secure_filename(file.filename) or "dataset.csv")[:100]
+        if not filename.lower().endswith(".csv"):
+            filename += ".csv"
+        df = load_data(file.stream)
 
         # ----------------------------------------------------
         # VALIDATE
@@ -946,26 +934,8 @@ def upload_file():
         # DUPLICATES
         # ----------------------------------------------------
 
-        try:
-
-            duplicates = find_duplicates(
-                df
-            )
-
-            duplicate_records = len(
-                duplicates
-            )
-
-        except Exception as error:
-
-            print(
-                "Duplicate detection error:",
-                error
-            )
-
-            duplicates = pd.DataFrame()
-
-            duplicate_records = 0
+        duplicates = find_duplicates(df)
+        duplicate_records = len(duplicates)
 
         # ----------------------------------------------------
         # QUALITY SCORE
@@ -1015,164 +985,163 @@ def upload_file():
         # DATABASE
         # ====================================================
 
-        connection = get_connection()
-
-        cursor = connection.cursor()
-
-        cursor.execute(
-            """
-            INSERT INTO datasets
-            (
-                filename,
-                total_records,
-                quality_score
-            )
-            VALUES (?, ?, ?)
-            """,
-            (
-                filename,
-                int(
-                    validation_results[
-                        "total_records"
-                    ]
-                ),
-                quality_score
-            )
-        )
-
-        dataset_id = cursor.lastrowid
-
-        # ----------------------------------------------------
-        # SAVE RECORDS
-        # ----------------------------------------------------
-
-        for _, row in df.iterrows():
-
-            def db_value(column):
-
-                value = row.get(
-                    column,
-                    ""
-                )
-
-                if pd.isna(value):
-                    return None
-
-                # Convert NumPy values before SQLite
-                if isinstance(
-                    value,
-                    np.integer
-                ):
-                    return int(value)
-
-                if isinstance(
-                    value,
-                    np.floating
-                ):
-                    return float(value)
-
-                return value
-
-            customer_id = db_value(
-                "customer_id"
-            )
-
-            if customer_id is None:
-
-                customer_id = ""
-
-            else:
-
-                customer_id = str(
-                    customer_id
-                )
+        with closing(get_connection()) as connection, connection:
+            cursor = connection.cursor()
 
             cursor.execute(
                 """
-                INSERT INTO records
+                INSERT INTO datasets
                 (
-                    dataset_id,
-                    customer_id,
-                    name,
-                    email,
-                    phone,
-                    city,
-                    latitude,
-                    longitude
+                    filename,
+                    total_records,
+                    quality_score
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?)
                 """,
                 (
-                    dataset_id,
-                    customer_id,
-                    db_value("name"),
-                    db_value("email"),
-                    db_value("phone"),
-                    db_value("city"),
-                    db_value("latitude"),
-                    db_value("longitude")
+                    filename if app.config["STORE_RECORDS"] else "dataset.csv",
+                    int(
+                        validation_results[
+                            "total_records"
+                        ]
+                    ),
+                    quality_score
                 )
             )
 
-        # ----------------------------------------------------
-        # SAVE ISSUE SUMMARY
-        # ----------------------------------------------------
+            dataset_id = cursor.lastrowid
 
-        issue_values = [
+            # ----------------------------------------------------
+            # SAVE RECORDS
+            # ----------------------------------------------------
 
-            (
-                validation_results[
-                    "missing_values"
-                ],
-                "Missing Values"
-            ),
+            if app.config["STORE_RECORDS"]:
+                for _, row in df.iterrows():
 
-            (
-                validation_results[
-                    "invalid_emails"
-                ],
-                "Invalid Emails"
-            ),
+                    def db_value(column):
 
-            (
-                validation_results[
-                    "invalid_phones"
-                ],
-                "Invalid Phones"
-            ),
+                        value = row.get(
+                            column,
+                            ""
+                        )
 
-            (
-                duplicate_records,
-                "Duplicate Records"
-            )
-        ]
+                        if pd.isna(value):
+                            return None
 
-        for count, issue_type in issue_values:
+                        # Convert NumPy values before SQLite
+                        if isinstance(
+                            value,
+                            np.integer
+                        ):
+                            return int(value)
 
-            count = int(count)
+                        if isinstance(
+                            value,
+                            np.floating
+                        ):
+                            return float(value)
 
-            if count > 0:
+                        return value
 
-                cursor.execute(
-                    """
-                    INSERT INTO issues
-                    (
-                        dataset_id,
-                        issue_type,
-                        description
+                    customer_id = db_value(
+                        "customer_id"
                     )
-                    VALUES (?, ?, ?)
-                    """,
-                    (
-                        dataset_id,
-                        issue_type,
-                        f"{count} {issue_type.lower()} detected"
+
+                    if customer_id is None:
+
+                        customer_id = ""
+
+                    else:
+
+                        customer_id = str(
+                            customer_id
+                        )
+
+                    cursor.execute(
+                        """
+                        INSERT INTO records
+                        (
+                            dataset_id,
+                            customer_id,
+                            name,
+                            email,
+                            phone,
+                            city,
+                            latitude,
+                            longitude
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            dataset_id,
+                            customer_id,
+                            db_value("name"),
+                            db_value("email"),
+                            db_value("phone"),
+                            db_value("city"),
+                            db_value("latitude"),
+                            db_value("longitude")
+                        )
                     )
+
+            # ----------------------------------------------------
+            # SAVE ISSUE SUMMARY
+            # ----------------------------------------------------
+
+            issue_values = [
+
+                (
+                    validation_results[
+                        "missing_values"
+                    ],
+                    "Missing Values"
+                ),
+
+                (
+                    validation_results[
+                        "invalid_emails"
+                    ],
+                    "Invalid Emails"
+                ),
+
+                (
+                    validation_results[
+                        "invalid_phones"
+                    ],
+                    "Invalid Phones"
+                ),
+
+                (
+                    duplicate_records,
+                    "Duplicate Records"
                 )
+            ]
 
-        connection.commit()
+            for count, issue_type in issue_values:
 
-        connection.close()
+                count = int(count)
+
+                if count > 0:
+
+                    cursor.execute(
+                        """
+                        INSERT INTO issues
+                        (
+                            dataset_id,
+                            issue_type,
+                            description
+                        )
+                        VALUES (?, ?, ?)
+                        """,
+                        (
+                            dataset_id,
+                            issue_type,
+                            f"{count} {issue_type.lower()} detected"
+                        )
+                    )
+
+            connection.commit()
+
 
         # ====================================================
         # DUPLICATES FOR FRONTEND
@@ -1349,26 +1318,13 @@ def upload_file():
             )
         )
 
-    except Exception as error:
-
-        print(
-            "\n========== ANALYSIS ERROR =========="
-        )
-
-        print(
-            repr(error)
-        )
-
-        print(
-            "====================================\n"
-        )
-
-        return jsonify({
-
-            "error":
-                str(error)
-
-        }), 500
+    except RequestEntityTooLarge:
+        raise
+    except (ValueError, UnicodeError, pd.errors.ParserError) as error:
+        return jsonify(error="Invalid or unsupported CSV (check headers, encoding, structure and row limit)."), 400
+    except Exception:
+        app.logger.error("Dataset processing failed")
+        return jsonify(error="Dataset processing failed."), 500
 
 
 # ============================================================
@@ -1414,26 +1370,10 @@ def clean_file():
         # SAVE ORIGINAL
         # ----------------------------------------------------
 
-        filename = secure_filename(
-            file.filename
-        )
-
-        original_path = os.path.join(
-            app.config["UPLOAD_FOLDER"],
-            filename
-        )
-
-        file.save(
-            original_path
-        )
-
-        # ----------------------------------------------------
-        # LOAD ORIGINAL
-        # ----------------------------------------------------
-
-        original_df = load_data(
-            original_path
-        )
+        filename = (secure_filename(file.filename) or "dataset.csv")[:100]
+        if not filename.lower().endswith(".csv"):
+            filename += ".csv"
+        original_df = load_data(file.stream)
 
         # ----------------------------------------------------
         # CLEAN DATA
@@ -1557,15 +1497,14 @@ def clean_file():
             + filename
         )
 
-        cleaned_path = os.path.join(
-            app.config["CLEANED_FOLDER"],
-            cleaned_filename
+        cleanup_downloads()
+        download_token = download_owner() + "_" + secrets.token_hex(16) + "_" + cleaned_filename
+        cleaned_path = os.path.join(app.config["CLEANED_FOLDER"], download_token)
+        # Neutralize formula-like text in spreadsheet exports only; retain raw preview.
+        export_df = cleaned_df.map(
+            lambda value: "'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) and not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", value.strip()) else value
         )
-
-        cleaned_df.to_csv(
-            cleaned_path,
-            index=False
-        )
+        export_df.to_csv(cleaned_path, index=False)
 
         # ====================================================
         # CLEANING SUMMARY
@@ -1621,6 +1560,7 @@ def clean_file():
 
             "cleaned_filename":
                 cleaned_filename,
+            "download_token": download_token,
 
             "cleaning":
                 cleaning_summary,
@@ -1667,26 +1607,13 @@ def clean_file():
             )
         )
 
-    except Exception as error:
-
-        print(
-            "\n========== CLEANING ERROR =========="
-        )
-
-        print(
-            repr(error)
-        )
-
-        print(
-            "====================================\n"
-        )
-
-        return jsonify({
-
-            "error":
-                str(error)
-
-        }), 500
+    except RequestEntityTooLarge:
+        raise
+    except (ValueError, UnicodeError, pd.errors.ParserError) as error:
+        return jsonify(error="Invalid or unsupported CSV (check headers, encoding, structure and row limit)."), 400
+    except Exception:
+        app.logger.error("Dataset processing failed")
+        return jsonify(error="Dataset processing failed."), 500
 
 
 # ============================================================
@@ -1701,36 +1628,16 @@ def download_cleaned_file(
     filename
 ):
 
-    safe_filename = secure_filename(
-        filename
-    )
-
-    file_path = os.path.join(
-        app.config["CLEANED_FOLDER"],
-        safe_filename
-    )
-
-    if not os.path.exists(
-        file_path
-    ):
-
-        return jsonify({
-
-            "error":
-                "Cleaned file not found."
-
-        }), 404
-
-    return send_file(
-
-        file_path,
-
-        as_attachment=True,
-
-        download_name=safe_filename,
-
-        mimetype="text/csv"
-    )
+    cleanup_downloads()
+    owner = session.get("download_owner")
+    safe_filename = secure_filename(filename)
+    if not owner or filename != safe_filename or not filename.startswith(owner + "_"):
+        return jsonify(error="Cleaned file not found."), 404
+    file_path = Path(app.config["CLEANED_FOLDER"]) / safe_filename
+    if not file_path.is_file():
+        return jsonify(error="Cleaned file not found or expired."), 404
+    download_name = safe_filename.split("_", 2)[-1]
+    return send_file(file_path, as_attachment=True, download_name=download_name, mimetype="text/csv")
 
 
 # ============================================================
@@ -1740,5 +1647,5 @@ def download_cleaned_file(
 if __name__ == "__main__":
 
     app.run(
-        debug=True
+        debug=False
     )

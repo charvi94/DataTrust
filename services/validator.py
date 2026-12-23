@@ -8,12 +8,15 @@ import re
 
 def load_data(file_path):
 
-    df = pd.read_csv(
-        file_path,
-        dtype={"phone": "string"}
-    )
-
-    return df
+    # Keep identity fields as strings, including leading zeroes. Limit work
+    # before validation. Treat whitespace-only values as missing.
+    df = pd.read_csv(file_path, dtype=str, nrows=10001, encoding="utf-8-sig")
+    if len(df) > 10000 or len(df.columns) > 100 or not len(df):
+        raise ValueError("CSV must contain 1–10000 rows and at most 100 columns")
+    df.columns = df.columns.str.strip().str.lower().str.replace(r"\s+", "_", regex=True)
+    if df.columns.duplicated().any():
+        raise ValueError("Duplicate normalized column names")
+    return df.replace(r"^\s*$", pd.NA, regex=True)
 
 
 # ==========================================
@@ -38,6 +41,19 @@ def is_valid_email(email):
 # VALIDATE DATASET
 # ==========================================
 
+def is_valid_phone(value):
+    """Validate Indian 10-digit phone format, allowing common separators."""
+    if pd.isna(value):
+        return False
+    value = str(value).strip()
+    if not re.fullmatch(r"\+?[0-9()\s-]+", value):
+        return False
+    digits = re.sub(r"\D", "", value)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    return len(digits) == 10
+
+
 def validate_data(df):
 
     results = {
@@ -61,7 +77,7 @@ def validate_data(df):
     # ======================================
 
     results["missing_values"] = int(
-        df.isnull().sum().sum()
+        df.replace(r"^\s*$", pd.NA, regex=True).isnull().sum().sum()
     )
 
 
@@ -108,7 +124,7 @@ def validate_data(df):
 
         invalid_phones = (
             phones.ne("") &
-            (phones.str.len() != 10)
+            (~phones.apply(is_valid_phone))
         )
 
         results["invalid_phones"] = int(

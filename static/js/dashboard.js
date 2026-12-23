@@ -1304,7 +1304,8 @@ cleanButton.addEventListener(
                         data.filename ||
                         file.name
                     )
-                )
+                ),
+                data.download_token
             );
 
 
@@ -1636,7 +1637,7 @@ function renderCleanedDataset(
 // ============================================================
 
 function createDownloadButton(
-    filename
+    filename, token
 ) {
 
     const container =
@@ -1657,7 +1658,7 @@ function createDownloadButton(
     button.href =
         "/api/download/" +
         encodeURIComponent(
-            filename
+            token || filename
         );
 
 

@@ -11,6 +11,8 @@ def normalize_text(value):
 def find_duplicates(df):
 
     data = df.copy()
+    if not {"name", "email"}.issubset(data.columns):
+        return data.iloc[0:0].copy()
 
     # Normalize name
     if "name" in data.columns:
@@ -30,6 +32,7 @@ def find_duplicates(df):
         keep=False
     )
 
-    duplicates = data[duplicate_mask]
+    valid_key = data["normalized_name"].ne("") & data["normalized_email"].ne("")
+    duplicates = data[duplicate_mask & valid_key]
 
     return duplicates

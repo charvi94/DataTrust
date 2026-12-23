@@ -1,10 +1,11 @@
 import sqlite3
+import os
 from pathlib import Path
 
 
 # Database location
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATABASE_PATH = BASE_DIR / "datatrust.db"
+DATABASE_PATH = Path(os.environ.get("DATATRUST_DB_PATH", str(BASE_DIR / "datatrust.db")))
 
 
 def get_connection():
@@ -19,6 +20,7 @@ def get_connection():
 
     # Enable WAL mode to reduce database locking problems
     connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA foreign_keys=ON")
 
     # Allows columns to be accessed by name
     connection.row_factory = sqlite3.Row

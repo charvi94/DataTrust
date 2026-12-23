@@ -65,3 +65,11 @@ Thumbs.db
 # ==============================
 
 *.log
+# Allow only the explicitly fictional sample dataset
+!data/sample_customers.csv
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+.pytest_cache/
+*.zip

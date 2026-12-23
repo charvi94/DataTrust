@@ -3,7 +3,7 @@ from services.duplicate_detector import find_duplicates
 from services.quality_scorer import calculate_quality_score
 
 
-df = load_data("data/customers.csv")
+df = load_data("data/sample_customers.csv")
 
 # Validation
 results = validate_data(df)

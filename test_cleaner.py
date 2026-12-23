@@ -2,7 +2,7 @@ from services.validator import load_data
 from services.cleaner import clean_dataframe
 
 
-file_path = "uploads/customers.csv"
+file_path = "data/sample_customers.csv"
 
 df = load_data(file_path)
 

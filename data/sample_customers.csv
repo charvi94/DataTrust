@@ -1,0 +1,7 @@
+customer_id,name,email,phone,city,latitude,longitude
+DEMO-001,  example alpha  ,ALPHA@EXAMPLE.INVALID,0000000001, delhi ,28.6139,77.2090
+DEMO-002,Example Alpha,alpha@example.invalid,0000000001,Delhi,28.6139,77.2090
+DEMO-003,Example Beta,beta-invalid,12345, mumbai ,19.0760,72.8777
+DEMO-004,,gamma@example.invalid,+91 00000 00004,Bengaluru,12.9716,77.5946
+DEMO-005,Example Delta,,0000000005,Pune,18.5204,73.8567
+DEMO-006,Example Epsilon,epsilon@example.invalid,0000000006,Kolkata,22.5726,88.3639
